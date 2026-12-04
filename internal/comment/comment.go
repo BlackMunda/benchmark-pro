@@ -1,18 +1,17 @@
-// Package comment formats a benchmark report as GitHub-flavored Markdown for
-// a PR comment.
+// Package comment formats a benchmark run as GitHub-flavored Markdown for a PR
+// comment, and as the one-line description of the commit status.
 //
-// IMPORTANT SCOPE NOTE: baseline comparison is a weeks 9-10 deliverable, not
-// built yet. This package can only report "did these queries run, and how
-// fast" — it has no previous commit's numbers to diff against, so it cannot
-// yet say "regression" or enforce the 10% threshold from the V1 brief. The
-// heading below says so explicitly rather than implying more than the
-// system currently does.
+// With a baseline comparison it renders the layout from the V1 brief
+// (baseline / new / change per query, then an overall verdict). Without one —
+// the first PR to add benchmarks.yaml has nothing to compare against — it
+// shows raw timings and says plainly that no regression check was possible.
 package comment
 
 import (
 	"fmt"
 	"strings"
 
+	"benchmarkpro/internal/compare"
 	"benchmarkpro/internal/report"
 )
 
@@ -23,43 +22,113 @@ func fmtUS(v float64) string {
 	return fmt.Sprintf("%.1fus", v)
 }
 
-// Format renders rep as a Markdown table plus a one-line summary.
-func Format(rep report.Report) string {
+var verdictCell = map[compare.Verdict]string{
+	compare.Improved:   "✅ faster",
+	compare.Unchanged:  "✅ ok",
+	compare.Regression: "⚠️ **REGRESSION**",
+	compare.New:        "🆕 new",
+	compare.Removed:    "➖ removed",
+	compare.Error:      "❌ failed to run",
+}
+
+// Format renders the PR comment. res is nil when there was no baseline;
+// note then explains why (shown to the reader), and baselineRef names the
+// commit compared against when there was one.
+func Format(rep report.Report, res *compare.Result, baselineRef, note string) string {
 	var b strings.Builder
 	b.WriteString("## BenchmarkPro Results\n\n")
-	b.WriteString(fmt.Sprintf("Engine: `%s` · _baseline comparison not yet available (weeks 9-10) — these are this PR's raw timings, not a regression check._\n\n", rep.Engine))
-	b.WriteString("| Query | Runs | Avg | Min | Max | P99 | Status |\n")
-	b.WriteString("|---|---|---|---|---|---|---|\n")
 
-	anyError := false
-	for _, bm := range rep.Benchmarks {
-		if bm.Error != "" {
-			anyError = true
-			b.WriteString(fmt.Sprintf("| `%s` | %d | - | - | - | - | ❌ %s |\n", bm.Name, bm.Runs, bm.Error))
-			continue
+	if res == nil {
+		b.WriteString(fmt.Sprintf("Engine: `%s` · **No baseline to compare against** (%s), so this is this PR's raw timings only — no regression check was possible.\n\n", rep.Engine, note))
+		b.WriteString("| Query | Runs | Median | Min | Max | Status |\n|---|---|---|---|---|---|\n")
+		for _, bm := range rep.Benchmarks {
+			if bm.Error != "" {
+				b.WriteString(fmt.Sprintf("| `%s` | %d | - | - | - | ❌ %s |\n", bm.Name, bm.Runs, bm.Error))
+				continue
+			}
+			b.WriteString(fmt.Sprintf("| `%s` | %d | %s | %s | %s | ✅ |\n",
+				bm.Name, bm.Runs, fmtUS(compare.Statistic(bm)), fmtUS(bm.MinUS), fmtUS(bm.MaxUS)))
 		}
-		b.WriteString(fmt.Sprintf("| `%s` | %d | %s | %s | %s | %s | ✅ |\n",
-			bm.Name, bm.Runs, fmtUS(bm.AvgUS), fmtUS(bm.MinUS), fmtUS(bm.MaxUS), fmtUS(bm.P99US)))
+		b.WriteString("\n")
+		if anyError(rep) {
+			b.WriteString("**Overall: ❌ one or more queries failed to run.**\n")
+		} else {
+			b.WriteString("**Overall: ✅ all queries ran** (nothing to compare against yet).\n")
+		}
+		return b.String()
 	}
 
+	b.WriteString(fmt.Sprintf("Engine: `%s` · compared against base commit `%s` · regression = **%.0f%%+ slower** (changes under %s are ignored as noise) · compared on the %s of %d runs\n\n",
+		rep.Engine, baselineRef, res.ThresholdPct, fmtUS(res.MinDeltaUS), statWords(res.Stat), runsOf(rep)))
+	b.WriteString("| Query | Baseline | New | Change | Result |\n|---|---|---|---|---|\n")
+	for _, it := range res.Items {
+		base, cur, change := "-", "-", "-"
+		if it.Verdict != compare.New && it.Verdict != compare.Error {
+			base = fmtUS(it.BaselineUS)
+		}
+		if it.Verdict != compare.Removed && it.Verdict != compare.Error {
+			cur = fmtUS(it.CurrentUS)
+		}
+		if it.Verdict == compare.Improved || it.Verdict == compare.Unchanged || it.Verdict == compare.Regression {
+			change = fmt.Sprintf("%+.1f%%", it.ChangePct)
+		}
+		cell := verdictCell[it.Verdict]
+		if it.Verdict == compare.Error {
+			cell += ": " + it.Note
+		}
+		b.WriteString(fmt.Sprintf("| `%s` | %s | %s | %s | %s |\n", it.Name, base, cur, change, cell))
+	}
 	b.WriteString("\n")
-	if anyError {
+
+	switch {
+	case res.Counts[compare.Regression] > 0:
+		b.WriteString(fmt.Sprintf("**Overall: ❌ REGRESSION** — %s. Merge blocked until fixed.\n", res.OneLine()))
+	case res.Counts[compare.Error] > 0:
 		b.WriteString("**Overall: ❌ one or more queries failed to run.**\n")
-	} else {
-		b.WriteString("**Overall: ✅ all queries ran successfully.**\n")
+	default:
+		b.WriteString(fmt.Sprintf("**Overall: ✅ %s.**\n", res.OneLine()))
 	}
 	return b.String()
 }
 
-// Summary is a one-line status, used for the commit status description
-// (GitHub truncates that field to ~140 chars, so it must stay short).
-func Summary(rep report.Report) (state string, description string) {
+func statWords(s compare.Stat) string {
+	if s == compare.StatMin {
+		return "fastest"
+	}
+	return "median"
+}
+
+func runsOf(rep report.Report) int {
+	if len(rep.Benchmarks) == 0 {
+		return 0
+	}
+	return rep.Benchmarks[0].Runs
+}
+
+func anyError(rep report.Report) bool {
+	for _, bm := range rep.Benchmarks {
+		if bm.Error != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Summary returns the commit status state and its description (GitHub cuts
+// the description off at about 140 characters, so it stays short).
+func Summary(rep report.Report, res *compare.Result) (state, description string) {
 	for _, bm := range rep.Benchmarks {
 		if bm.Error != "" {
 			return "failure", fmt.Sprintf("%s failed: %s", bm.Name, truncate(bm.Error, 80))
 		}
 	}
-	return "success", fmt.Sprintf("%d quer%s ran successfully", len(rep.Benchmarks), plural(len(rep.Benchmarks)))
+	if res == nil {
+		return "success", fmt.Sprintf("%d quer%s ran; no baseline to compare against", len(rep.Benchmarks), plural(len(rep.Benchmarks)))
+	}
+	if res.Failed() {
+		return "failure", truncate(res.OneLine(), 140)
+	}
+	return "success", truncate(res.OneLine(), 140)
 }
 
 func plural(n int) string {
@@ -73,5 +142,5 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "..."
+	return s[:n-3] + "..."
 }

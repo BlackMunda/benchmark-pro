@@ -1,148 +1,145 @@
-# BenchmarkPro (Go)
+# BenchmarkPro
 
-Auto-run database query benchmarks on every PR, show results, and (once weeks 9-11 land)
-block merges on regressions. Go port of the Python `benchmark-pro` project — same spec
-format, same JSON result schema.
+Automatically benchmark database queries on every pull request, compare them to the base
+branch, and fail the PR's status check when a query gets meaningfully slower.
 
-**Status: weeks 1-6 of 12.**
+```
+PR opened/updated -> webhook -> benchmark base commit + PR commit -> compare -> PR comment + status check
+```
 
-| Weeks | Deliverable | Status |
-|---|---|---|
-| 1-2 | Benchmark framework (spec, runner, stats, CLI) | ✅ Done |
-| 3-4 | GitHub webhook service | ✅ Done |
-| 5-6 | Realistic test data generation | ✅ Done |
-| 7-8 | Query execution + timing | ✅ Already covered by weeks 1-2's runner |
-| 9-10 | Baseline comparison (10% regression threshold) | ⬜ Not built — see note below |
-| 11 | Merge-blocking GitHub status check | ⬜ Not built — see note below |
+## Status
 
-**Important:** the webhook server posts a comment and a status today, but it is **not yet a
-regression check** — there's no saved baseline to compare against. It reports "did these
-queries run, and how fast", not "did they get slower." The PR comment says this explicitly.
-Don't point a real branch-protection rule at this yet; it'll always report success/failure
-based only on whether queries executed without error.
+| V1 deliverable | Status |
+|---|---|
+| Benchmark framework (YAML spec, runner, avg/min/max/p99/stdev) | Done |
+| GitHub webhook (signature check, PR checkout) | Done, tested against a local git repo + fake GitHub; **not yet against a live repo** |
+| Test data generator (10K users / 50K logs, deterministic, Zipf) | Done |
+| Query timing | Done (SQLite and PostgreSQL 16) |
+| Baseline comparison (regression if >= 10% slower) | Done |
+| GitHub comment with results | Done |
+| GitHub status check (success / failure) | Done; a regression sets `failure` |
+| CLI for local testing | Done (progress bar, `N pass, M regression`, exit codes) |
+| Tested on real PRs | **Not done** |
+| Server support for PostgreSQL | Not done (CLI supports it) |
 
-## Dependencies
+Measured behaviour, including where it falls short, is in [`docs/EVALUATION.md`](docs/EVALUATION.md).
+**Read its false-alarm numbers before turning this into a required check:** on a noisy host the
+default 10% rule blocked clean PRs 6-28% of the time.
 
-- `github.com/mattn/go-sqlite3` — SQLite driver (cgo; needs gcc)
-- `github.com/lib/pq` — Postgres driver (pure Go)
-- `github.com/goccy/go-yaml` — YAML parsing
-- Everything else (webhook signature verification, the GitHub API client, the HTTP server,
-  git checkout) is Go standard library only — no new dependencies for weeks 3-6.
-
-## Part 1: the CLI (local / weeks 1-2)
+## Quick start
 
 ```bash
 go build -o benchmark-pro ./cmd/benchmark-pro
-./benchmark-pro run --init --out results.json
+./benchmark-pro run --init --out baseline.json          # SQLite, no setup
+# ...change the schema or a query, then:
+./benchmark-pro run --init --baseline baseline.json     # compare; exit code 3 on regression
+go test ./...
 ```
 
-New flags from weeks 5-6 (defaults match the V1 brief's "10K rows"):
+Needs Go 1.22+ and gcc (the SQLite driver uses cgo). See `scripts/demo.sh` for three simulated PRs.
 
-| Flag | Default | Meaning |
-|---|---|---|
-| `--users` | `10000` | Users to seed |
-| `--logs` | `50000` | Logs to seed |
-| `--seed` | `42` | Random seed — same seed always produces the same data |
-
-```bash
-./benchmark-pro run --init --users 500 --logs 2000 --seed 1 --out results.json  # smaller/faster for quick checks
-```
-
-### Postgres
+### PostgreSQL
 
 ```bash
 docker compose up -d
 ./benchmark-pro run --init --engine postgres \
-  --dsn "postgres://bench:bench@localhost:5433/bench?sslmode=disable" --out results.json
+  --dsn "postgres://bench:bench@localhost:5433/bench?sslmode=disable" --out baseline.json
 ```
 
-## Part 2: the webhook server (weeks 3-4)
+## CLI
+
+| Command | Purpose |
+|---|---|
+| `benchmark-pro run` | Run every benchmark; print a table; `--out` writes JSON; `--baseline` compares afterwards |
+| `benchmark-pro compare --baseline a.json --current b.json` | Compare two saved reports |
+| `benchmark-pro init-db` | Reset the schema and load seed data |
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--spec` | `benchmarks.yaml` | Query spec |
+| `--engine`, `--dsn` | from spec / `$BENCH_DSN` | `sqlite` or `postgres` |
+| `--users`, `--logs`, `--seed` | 10000, 50000, 42 | Seed data (same seed = same data) |
+| `--threshold` | 10 | A query this many percent slower is a regression |
+| `--min-delta-us` | 50 | Ignore changes smaller than this (noise floor, microseconds; 0 = off) |
+| `--stat` | median | Statistic compared per query: `median` or `min` |
+
+**Exit codes:** `0` ok · `1` a benchmark failed to run · `2` bad spec/flags · `3` regression.
+
+Example output:
+
+```
+benchmark                     baseline         new    change  verdict
+user_lookup_by_email            12.1us     352.4us  +2813.3%  REGRESSION
+logs_for_user                   10.9us      2.08ms +18936.4%  REGRESSION
+batch_delete_logs              46.30ms     10.80ms    -76.7%  FASTER
+
+Results: 2 pass, 2 regression (threshold 10% slower, compared on median of runs)
+Overall: FAIL
+```
+
+## Webhook server
 
 ```bash
 go build -o benchmark-pro-server ./cmd/benchmark-pro-server
-WEBHOOK_SECRET=your-webhook-secret GITHUB_TOKEN=ghp_xxx ./benchmark-pro-server
+WEBHOOK_SECRET=... GITHUB_TOKEN=... ./benchmark-pro-server
 ```
-
-Environment variables:
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `WEBHOOK_SECRET` | yes | Must match the secret configured on the GitHub webhook |
-| `GITHUB_TOKEN` | yes | Token with `repo:status` + comment permissions |
-| `PORT` | no (default `8080`) | HTTP port |
-| `WORKDIR` | no (default OS temp dir) | Base directory for per-PR checkouts |
+| `WEBHOOK_SECRET` | yes | Must match the secret on the GitHub webhook |
+| `GITHUB_TOKEN` | yes | Token allowed to set commit statuses and comment |
+| `PORT` | no (8080) | HTTP port |
+| `WORKDIR` | no (OS temp) | Where PRs are checked out |
+| `THRESHOLD_PCT`, `MIN_DELTA_US`, `STAT` | no (10, 50, median) | Same as the CLI flags |
 
-### What it does, end to end
+For each `opened` / `synchronize` / `reopened` PR event it: verifies the HMAC signature, replies
+`202`, sets status `pending`, checks out the PR head (`refs/pull/N/head`) and its **base commit**,
+runs a discarded warm-up pass, benchmarks base then head against fresh in-memory SQLite
+databases, compares, posts a comment, and sets `success` / `failure`.
 
-1. GitHub POSTs a `pull_request` event to `/webhook`.
-2. The signature is verified against `WEBHOOK_SECRET` (HMAC-SHA256) before the body is trusted.
-3. Only `opened`, `synchronize`, `reopened` actions trigger a run; everything else is ignored (200 OK, no-op).
-4. Responds `202 Accepted` immediately (GitHub expects a response within ~10s), then runs the rest in the background.
-5. Sets a `pending` commit status.
-6. `git clone`s the repo and fetches `refs/pull/<N>/head` — the ref GitHub always exposes for a PR's head commit, including PRs from forks.
-7. Loads that commit's `benchmarks.yaml`, applies its `db/schema.sql` to a fresh **in-memory SQLite database** (isolated per run — concurrent webhook deliveries never share state), seeds it, and runs every benchmark.
-8. Posts a Markdown comment with the results table and sets the final `success`/`failure` commit status.
+If the base branch has no `benchmarks.yaml` yet (the first PR that adds benchmarking) there is
+nothing to compare against: the comment says so, no regression is claimed, and the status is `success`.
 
-### Setting it up against a real repo
+**Setup:** deploy it where GitHub can reach it (for local testing use smee.io or `ngrok http 8080`);
+add a webhook (Settings -> Webhooks) with content type `application/json`, your secret, and the
+"Pull requests" event; for blocking merges, make the `benchmark-pro` status required under branch protection.
 
-1. **Deploy it somewhere reachable from the internet.** For local testing, use [smee.io](https://smee.io) or `ngrok http 8080` to forward a public URL to your machine.
-2. **Add a webhook** on the GitHub repo: Settings → Webhooks → Add webhook. Payload URL = your server's `/webhook` endpoint, content type = `application/json`, secret = the same value as `WEBHOOK_SECRET`, events = "Pull requests" only.
-3. **Generate a token** with `repo:status` scope (classic PAT) or, for a GitHub App, an installation token with Checks/Statuses + Pull requests (write) permissions.
-4. **Branch protection** (optional, and not meaningful yet — see the status note above): Settings → Branches → require the `benchmark-pro` status check to pass before merging.
+## Writing benchmarks (`benchmarks.yaml`)
 
-### Known limitations (documented, not silently ignored)
-
-- **Postgres isn't supported by the server yet** — it refuses specs with `engine: postgres`
-  with a clear error. Running an isolated Postgres database per concurrent PR needs more
-  infrastructure than an in-memory SQLite file; see `docs/DESIGN.md`.
-- **No regression detection yet.** The comment and status reflect only whether queries ran
-  without error, not whether they got slower. That's weeks 9-11.
-- **The commit-status API, not the newer Checks API**, is used for the ✅/❌ — works with a
-  plain personal access token; a GitHub App could use Checks for richer UI later without
-  changing anything outside `internal/ghclient`.
-
-## Writing benchmarks
-
-See `benchmarks.yaml` — same format as the Python version. `%s` placeholders work for every
-engine; the adapter rewrites them per engine (`?` for SQLite, `$1, $2, ...` for Postgres).
+Use `%s` placeholders for every engine; they are rewritten per engine.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `name` | required | Unique id, `[A-Za-z0-9_.-]+`. Used to match against the baseline |
-| `sql` | required | Query text |
-| `params` | `[]` | Values for the placeholders |
-| `runs` | `10` | Measured runs |
-| `warmup` | `1` | Discarded runs before measuring |
-| `rollback` | `true` | Roll back after every run so INSERT/DELETE never change the data |
+| `name` | required | Unique id; baseline matching is by name |
+| `sql`, `params` | required, `[]` | Query and its parameters |
+| `runs`, `warmup` | 10, 1 | Measured runs / discarded runs |
+| `rollback` | true | Roll back each run so writes never persist |
 
 ## Layout
 
 ```
-internal/spec/        YAML spec loader + validation
-internal/dbadapter/    database/sql wrapper (sqlite3 + postgres), timed queries
-internal/sampledata/   realistic, deterministic seed data generator (weeks 5-6)
-internal/runner/       runs benchmarks, collects timings
-internal/stats/        avg/min/max/p99/stdev
-internal/report/       JSON result (same schema as the Python version)
-internal/webhook/      GitHub webhook signature verification + payload parsing (weeks 3-4)
-internal/checkout/     fetches a PR's code via git (weeks 3-4)
-internal/ghclient/     posts commit statuses + PR comments to the GitHub API (weeks 3-4)
-internal/comment/      formats a report as a PR comment (weeks 3-4)
-cmd/benchmark-pro/      the local CLI
-cmd/benchmark-pro-server/  the webhook service
-db/schema.sql, docker-compose.yml, benchmarks.yaml   shared config/data
+cmd/benchmark-pro/          CLI                          cmd/benchmark-pro-server/   webhook service
+internal/spec               YAML spec loading            internal/compare            baseline comparison
+internal/dbadapter          SQLite + Postgres, timing    internal/report             JSON result format
+internal/runner, stats      run + summarise              internal/sampledata         seed data generator
+internal/webhook            signature + payload          internal/checkout           git fetch of a PR / commit
+internal/ghclient           GitHub API client            internal/comment            PR comment formatting
+examples/, scripts/         demo + evaluation            docs/                       DESIGN.md, EVALUATION.md
 ```
 
-(`internal/testdata` isn't used as a package name — Go's tooling always ignores directories
-named `testdata`, so the generator lives in `internal/sampledata` instead.)
-
-## Testing
+## Tests
 
 ```bash
-go test ./...
+go test ./...                 # 69 tests; -race is clean
+BP_EVAL=1 go test ./cmd/benchmark-pro-server -run TestEval -v   # optional false-alarm measurement
 ```
 
-42 tests total, including one true end-to-end test (`TestEndToEndWebhookRun`) that sends a
-real signed HTTP request, clones a real local git fixture repo's PR ref, runs real SQL
-against a real in-memory SQLite database, and checks the resulting comment/status — all
-without touching the network or the real GitHub API.
+`TestEndToEnd*` send real signed HTTP requests, clone a real local git repository's PR ref,
+run real SQL, and check the comment and status; only GitHub itself is faked.
+
+## Known limitations
+
+* Not exercised against a live GitHub repository.
+* False alarms on noisy hosts (see `docs/EVALUATION.md`); threshold and noise floor were tuned on one machine.
+* The server runs SQLite only.
+* One `benchmarks.yaml` per repository root; benchmarks are matched by name.

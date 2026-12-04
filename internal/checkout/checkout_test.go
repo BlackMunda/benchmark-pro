@@ -8,6 +8,15 @@ import (
 	"testing"
 )
 
+// writeFile fails the test on error: a fixture that silently
+// failed to build would make later assertions fail for confusing reasons.
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func run(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -30,12 +39,12 @@ func buildFixtureRepo(t *testing.T, prNumber int) (repoDir string, headSHA strin
 	t.Helper()
 	repoDir = t.TempDir()
 	run(t, repoDir, "init", "-q", "-b", "main")
-	os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("main\n"), 0o644)
+	writeFile(t, filepath.Join(repoDir, "README.md"), "main\n")
 	run(t, repoDir, "add", ".")
 	run(t, repoDir, "commit", "-q", "-m", "initial commit on main")
 
 	run(t, repoDir, "checkout", "-q", "-b", "feature")
-	os.WriteFile(filepath.Join(repoDir, "benchmarks.yaml"), []byte("version: 1\n"), 0o644)
+	writeFile(t, filepath.Join(repoDir, "benchmarks.yaml"), "version: 1\n")
 	run(t, repoDir, "add", ".")
 	run(t, repoDir, "commit", "-q", "-m", "feature commit")
 	headSHA = run(t, repoDir, "rev-parse", "HEAD")
@@ -87,5 +96,45 @@ func TestFetchPRFailsForUnknownPR(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "checkout")
 	if err := FetchPR(context.Background(), "file://"+repoDir, dest, 999); err == nil {
 		t.Fatal("expected an error fetching a PR ref that doesn't exist")
+	}
+}
+
+// A PR's baseline is its BASE commit, which is usually not the branch tip (the
+// base branch may have moved on), so FetchCommit must reach an older commit.
+func TestFetchCommitChecksOutExactOlderSHA(t *testing.T) {
+	repoDir := t.TempDir()
+	run(t, repoDir, "init", "-q", "-b", "main")
+	writeFile(t, filepath.Join(repoDir, "old.txt"), "1\n")
+	run(t, repoDir, "add", ".")
+	run(t, repoDir, "commit", "-q", "-m", "first")
+	first := run(t, repoDir, "rev-parse", "HEAD")
+	first = first[:len(first)-1]
+
+	writeFile(t, filepath.Join(repoDir, "new.txt"), "2\n")
+	run(t, repoDir, "add", ".")
+	run(t, repoDir, "commit", "-q", "-m", "second (tip)")
+
+	dest := filepath.Join(t.TempDir(), "checkout")
+	if err := FetchCommit(context.Background(), "file://"+repoDir, dest, first); err != nil {
+		t.Fatalf("FetchCommit failed: %v", err)
+	}
+	got := run(t, dest, "rev-parse", "HEAD")
+	if got[:len(got)-1] != first {
+		t.Fatalf("checked out %s, want the older commit %s", got, first)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "old.txt")); err != nil {
+		t.Errorf("old.txt should exist at the older commit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "new.txt")); err == nil {
+		t.Error("new.txt must not exist: it was added after the requested commit")
+	}
+}
+
+func TestFetchCommitFailsForUnknownSHA(t *testing.T) {
+	repoDir, _ := buildFixtureRepo(t, 1)
+	dest := filepath.Join(t.TempDir(), "checkout")
+	err := FetchCommit(context.Background(), "file://"+repoDir, dest, "0123456789abcdef0123456789abcdef01234567")
+	if err == nil {
+		t.Fatal("expected an error for a commit that does not exist")
 	}
 }

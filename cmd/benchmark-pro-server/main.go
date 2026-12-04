@@ -5,7 +5,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 
+	"benchmarkpro/internal/compare"
 	"benchmarkpro/internal/ghclient"
 )
 
@@ -14,6 +16,18 @@ func env(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func envFloat(key string, def float64) float64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		log.Fatalf("%s must be a number, got %q", key, v)
+	}
+	return f
 }
 
 func main() {
@@ -29,13 +43,23 @@ func main() {
 	}
 
 	srv := NewServer(secret, ghclient.New(token))
+	srv.Compare.ThresholdPct = envFloat("THRESHOLD_PCT", srv.Compare.ThresholdPct)
+	srv.Compare.MinDeltaUS = envFloat("MIN_DELTA_US", srv.Compare.MinDeltaUS)
+	if v := os.Getenv("STAT"); v != "" {
+		if v != string(compare.StatMin) && v != string(compare.StatMedian) {
+			log.Fatalf("STAT must be min or median, got %q", v)
+		}
+		srv.Compare.Stat = compare.Stat(v)
+	}
 	if wd := os.Getenv("WORKDIR"); wd != "" {
 		srv.WorkDir = wd
 	}
 
 	http.Handle("/webhook", srv.Handler())
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "ok")
+		if _, err := fmt.Fprintln(w, "ok"); err != nil {
+			log.Printf("healthz: writing response: %v", err)
+		}
 	})
 
 	addr := ":" + port

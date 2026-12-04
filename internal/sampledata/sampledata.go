@@ -105,7 +105,7 @@ func Generate(cfg Config) ([]User, []Log) {
 		created := randTimeWithin(rng, userStart, refNow)
 		users[i] = User{
 			ID:        id,
-			Email:     fmt.Sprintf("%s.%s%d@example.com", lowerASCII(first), lowerASCII(last), id),
+			Email:     fmt.Sprintf("user%d@example.com", id), // predictable on purpose: benchmark specs look rows up by it
 			Name:      first + " " + last,
 			CreatedAt: created.Format("2006-01-02 15:04:05"),
 		}
@@ -124,14 +124,4 @@ func Generate(cfg Config) ([]User, []Log) {
 	}
 
 	return users, logs
-}
-
-func lowerASCII(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
-		}
-	}
-	return string(b)
 }

@@ -9,7 +9,7 @@ import (
 
 func sign(secret string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(body)
+	_, _ = mac.Write(body) // hash.Hash.Write never returns an error
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -49,7 +49,7 @@ func TestVerifySignatureRejectsMalformedHeader(t *testing.T) {
 const samplePayload = `{
   "action": "opened",
   "number": 42,
-  "pull_request": {"head": {"sha": "abc123", "ref": "feature-branch"}},
+  "pull_request": {"head": {"sha": "abc123", "ref": "feature-branch"}, "base": {"sha": "def456", "ref": "main"}},
   "repository": {
     "name": "myrepo",
     "full_name": "me/myrepo",
@@ -65,6 +65,9 @@ func TestParsePullRequestEvent(t *testing.T) {
 	}
 	if e.Number != 42 || e.PullRequest.Head.SHA != "abc123" || e.Repository.FullName != "me/myrepo" {
 		t.Fatalf("fields not parsed correctly: %+v", e)
+	}
+	if e.PullRequest.Base.SHA != "def456" || e.PullRequest.Base.Ref != "main" {
+		t.Fatalf("base commit not parsed (needed as the baseline): %+v", e.PullRequest.Base)
 	}
 	if !e.ShouldRun() {
 		t.Fatal("action=opened should trigger a run")

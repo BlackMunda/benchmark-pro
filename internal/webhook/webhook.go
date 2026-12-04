@@ -38,7 +38,9 @@ func VerifySignature(secret string, body []byte, signatureHeader string) bool {
 		return false
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(body)
+	if _, err := mac.Write(body); err != nil { // documented to never fail; checked anyway
+		return false
+	}
 	want := mac.Sum(nil)
 	return hmac.Equal(got, want)
 }
@@ -54,6 +56,12 @@ type PullRequestEvent struct {
 			SHA string `json:"sha"`
 			Ref string `json:"ref"`
 		} `json:"head"`
+		// Base is the branch the PR targets. Its commit is the baseline the
+		// PR's benchmark results are compared against.
+		Base struct {
+			SHA string `json:"sha"`
+			Ref string `json:"ref"`
+		} `json:"base"`
 	} `json:"pull_request"`
 	Repository struct {
 		Name     string `json:"name"`

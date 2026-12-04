@@ -19,7 +19,7 @@ benchmarks:
 
   - name: batch_delete_logs
     sql: "DELETE FROM logs WHERE created_at < %s"
-    params: ["2024-01-01"]
+    params: ["2024-10-01"]
     runs: 10
     rollback: true          # default: every run is rolled back, data is never changed
 

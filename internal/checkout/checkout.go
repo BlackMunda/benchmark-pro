@@ -34,3 +34,24 @@ func FetchPR(ctx context.Context, cloneURL, dir string, prNumber int) error {
 	}
 	return nil
 }
+
+// FetchCommit clones cloneURL into dir and checks out one specific commit.
+// Used for a PR's base commit, which is the baseline for comparison. Fetching
+// by SHA works for any commit reachable from a branch on GitHub.
+func FetchCommit(ctx context.Context, cloneURL, dir, sha string) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	steps := [][]string{
+		{"clone", "--no-checkout", "--depth", "1", cloneURL, dir},
+		{"-C", dir, "fetch", "--depth", "1", "origin", sha},
+		{"-C", dir, "checkout", "FETCH_HEAD"},
+	}
+	for _, args := range steps {
+		out, err := exec.CommandContext(ctx, "git", args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("git %v: %w: %s", args, err, out)
+		}
+	}
+	return nil
+}

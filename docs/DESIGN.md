@@ -13,19 +13,29 @@ GitHub webhook service in weeks 3-4.
 
 ```mermaid
 flowchart LR
-    subgraph cmd/benchmark-pro
-        CLI[main.go]
-    end
-    CLI --> SPEC[internal/spec]
-    CLI --> RUN[internal/runner]
-    RUN --> ADP[internal/dbadapter]
-    RUN --> ST[internal/stats]
-    CLI --> REP[internal/report]
+    CLI[cmd/benchmark-pro] --> SPEC[spec]
+    CLI --> RUN[runner]
+    CLI --> CMP[compare]
+    CLI --> REP[report]
+    SRV[cmd/benchmark-pro-server] --> WH[webhook]
+    SRV --> CO[checkout]
+    SRV --> GH[ghclient]
+    SRV --> CM[comment]
+    SRV --> SPEC
+    SRV --> RUN
+    SRV --> CMP
+    SRV --> REP
+    CM --> CMP
+    RUN --> ADP[dbadapter]
+    RUN --> ST[stats]
+    ADP --> SD[sampledata]
     ADP --> DB[(SQLite / Postgres)]
+    CMP --> REP
 ```
 
-`internal/` keeps these packages unimportable outside the module, matching the Python
-version's expectation that only the CLI and, later, the webhook service call into them.
+`internal/` keeps these packages unimportable outside the module. `compare`, `stats`, `spec`,
+`webhook` and `comment` do no I/O beyond reading their inputs, which is why they are tested
+exhaustively on their own; `dbadapter`, `checkout` and `ghclient` hold all the side effects.
 
 ## 3. Dependency choices
 
@@ -64,11 +74,19 @@ step reads doesn't change.
 
 ## 6. Testing
 
-`go vet` is clean and 15 tests cover the same cases as the Python suite: stats math,
-spec validation (6 invalid-spec cases), rollback behavior, a broken query not crashing the
-run, deterministic seeding (checked via a `SUM(id * user_id)` checksum rather than Python's
-full-row equality, since Go's `database/sql` returns typed values that are more work to
-compare row-by-row), and a full CLI run asserting on the JSON it writes.
+`go vet` is clean, 69 tests pass and `go test -race ./...` is clean. By area:
+
+* **Core (weeks 1-2):** stats math, spec validation (invalid-spec cases), rollback behaviour, a broken
+  query not crashing the run, deterministic seeding, and a full CLI run asserting on the JSON it writes.
+* **Test data:** counts, determinism, unique emails, valid foreign keys, uneven (Zipf) distribution, and a
+  guard that the sample spec's queries actually match rows in the seed data.
+* **Comparison:** every verdict, the exact threshold boundary, the noise floor, new / removed / errored
+  benchmarks, the median and min statistics, and the three examples from the V1 brief.
+* **CLI:** exit codes 0 / 2 / 3, `--threshold`, `--stat`, and `run --baseline`.
+* **Webhook and server:** signature accept / reject / tamper, payload parsing including the base commit,
+  `git` checkout of a PR ref and of an older commit by SHA, the GitHub client's request shape, and three
+  end-to-end scenarios (no baseline, real regression blocked, unchanged passes) using real signed HTTP
+  requests, a real local git repository, real SQL and a fake GitHub.
 
 ## 6a. Weeks 3-4: GitHub webhook
 
@@ -77,13 +95,13 @@ flowchart TD
     GH[GitHub: PR opened/updated] -->|POST /webhook, signed| H[Handler: verify signature]
     H -->|202 Accepted, then async| P[processEvent]
     P --> ST1[SetStatus: pending]
-    P --> FETCH[checkout.FetchPR: clone + fetch refs/pull/N/head]
-    FETCH --> LOAD[spec.Load benchmarks.yaml from PR code]
-    LOAD --> DB[in-memory SQLite: schema + sampledata.Seed]
-    DB --> RUN[runner.RunAll]
-    RUN --> REP[report.Build]
-    REP --> CMT[comment.Format] --> PC[PostComment]
-    REP --> SUM[comment.Summary] --> ST2[SetStatus: success/failure]
+    P --> FETCH[checkout: PR head + base commit]
+    FETCH --> WARM[discarded warm-up pass]
+    WARM --> RUNB[benchmark base: spec + schema + seed, in-memory SQLite]
+    RUNB --> RUNH[benchmark head: same]
+    RUNH --> CMP[compare.Compare: median, 10% threshold, 50us floor]
+    CMP --> CMT[comment.Format] --> PC[PostComment]
+    CMP --> SUM[comment.Summary] --> ST2[SetStatus: success / failure]
 ```
 
 **Signature verification (`internal/webhook`).** HMAC-SHA256 over the raw request body,
@@ -117,12 +135,9 @@ acknowledges and does the clone/run/report in a goroutine. `processEvent` is a p
 taking a parsed event, not tied to the HTTP layer, specifically so tests can call it directly
 against a local git fixture without a real webhook delivery.
 
-**What the PR comment does NOT yet claim.** `internal/comment` states explicitly, in the
-comment body, that baseline comparison isn't available yet. The commit status reflects only
-"did every query run without error" — not performance. This matters because a half-built
-regression check that looks complete is worse than an honest "not yet": a team that wires up
-branch protection against this status today would be blocking merges on query *correctness*,
-not *speed*, and should know that.
+**When there is no baseline.** The first PR that adds `benchmarks.yaml` has no base-branch
+benchmarks to compare against. The comment then says "No baseline to compare against" with the
+reason, shows raw timings only, and the status is `success`. It never invents a verdict.
 
 ## 6b. Weeks 5-6: realistic test data
 
@@ -144,23 +159,45 @@ flat distribution) with:
 - **CLI exposure.** `--users`, `--logs`, `--seed` flags let you shrink the dataset for fast
   local iteration or change the seed to test with a different random sample.
 
+## 6c. Baseline comparison (the regression check)
+
+`internal/compare` takes two `report.Report` values and classifies each benchmark, matched by
+name, as improved, unchanged, **regression**, new, removed or error. It touches no database,
+git or network, so every rule is unit-tested directly (including the three numbers from the
+V1 brief: 45 to 42 ms passes, 5000 to 5500 ms is flagged at exactly +10%).
+
+Design decisions and the alternative rejected for each:
+
+* **Baseline = the base commit benchmarked now, not a stored file.** Both runs share a machine
+  and a minute, and the base branch's own schema and queries are used. *Rejected:* committing a
+  baseline JSON, which goes stale whenever the machine, data or schema changes.
+* **Median of the runs, not the mean.** One slow run moves a mean of 10 samples a lot and a median
+  barely at all. `--stat min` is available; neither beat the other consistently (EVALUATION.md).
+* **Percentage threshold plus an absolute noise floor.** A bare 10% flagged identical code, because
+  a 10 us query moves 40-80% between runs. A change under 50 us is never flagged. *Rejected:* a
+  percentage alone (measured: 3-8 of 10 clean runs blocked).
+* **Warm-up pass before measuring.** Without it the first run in the process was systematically
+  slower, so the PR was wrongly flagged (7/30 on unchanged code, always "head slower").
+* **ABBA ordering, tried and removed.** No measured benefit, 60% more latency.
+* **Exit code 3 for regressions**, distinct from 1 (a query failed) and 2 (bad usage), so CI can tell them apart.
+* **A query that no longer runs fails the comparison**; new and removed queries do not.
+
+The honest limit: on a noisy single-core host the 10% rule still blocks clean PRs 6-28% of the
+time depending on threshold. `docs/EVALUATION.md` gives the numbers, and the `TestEval...`
+measurement lets a team calibrate threshold and floor for its own CI machines.
+
 ## 7. Known risks
 
 Same as the Python version's §8, plus: the SQLite driver's cgo dependency means the CLI must
 be built with a matching C toolchain for each target platform in CI (a plain
 `GOOS=... GOARCH=... go build` will not work for cross-compiling SQLite support).
 
-## 8. Out of scope through week 6
+## 8. Out of scope
 
-- **Baseline comparison and the 10% regression threshold (weeks 9-10).** Nothing in this
-  codebase yet compares one report to another — `comment.Format` says this outright in the
-  PR comment it generates, rather than quietly implying a check that isn't there.
-- **Merge-blocking (week 11).** Branch protection can be pointed at the `benchmark-pro`
-  status today, but since it only reflects "did queries run", not "did they regress", doing
-  so blocks merges on correctness, not speed. Real regression-based blocking needs weeks
-  9-11 first.
-- **Postgres support in the webhook server.** The CLI supports Postgres; the server
-  deliberately refuses `engine: postgres` specs with a clear error (see §6a) until there's a
-  plan for isolating concurrent PR runs against it.
-- **GitHub Checks API, richer PR UI, Slack notifications, Jenkins support** — all V2 items
-  per the original brief, untouched.
+* **Postgres in the webhook server.** The CLI supports Postgres; the server refuses
+  `engine: postgres` specs with a clear error until there is a plan for isolating concurrent PR
+  runs against it.
+* **Live GitHub validation.** Everything is tested against a local git repository and a fake
+  GitHub; a real webhook delivery with a real token has not been run.
+* **Statistical significance testing** over repeated sessions, instead of a single threshold.
+* **GitHub Checks API, load testing, query plan analysis, Slack, Jenkins:** V2 items in the original brief.

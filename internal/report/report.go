@@ -4,6 +4,7 @@ package report
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -80,4 +81,21 @@ func Write(rep Report, path string) error {
 	}
 	data = append(data, '\n')
 	return os.WriteFile(path, data, 0o644)
+}
+
+// Load reads a report previously saved with Write — this is how a baseline
+// is brought back for comparison.
+func Load(path string) (Report, error) {
+	var rep Report
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return rep, err
+	}
+	if err := json.Unmarshal(data, &rep); err != nil {
+		return rep, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if rep.SchemaVersion != SchemaVersion {
+		return rep, fmt.Errorf("%s has schema_version %d, this build reads %d", path, rep.SchemaVersion, SchemaVersion)
+	}
+	return rep, nil
 }

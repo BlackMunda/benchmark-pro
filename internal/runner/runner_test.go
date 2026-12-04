@@ -25,7 +25,11 @@ func newSeededAdapter(t *testing.T) *dbadapter.Adapter {
 	if err := a.Seed(100, 500); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { a.Close() })
+	t.Cleanup(func() {
+		if err := a.Close(); err != nil {
+			t.Errorf("closing adapter: %v", err)
+		}
+	})
 	return a
 }
 
@@ -97,12 +101,19 @@ func TestBadQueryIsReportedNotPanicked(t *testing.T) {
 
 func TestSeedIsDeterministic(t *testing.T) {
 	checksum := func() int64 {
-		schema, _ := os.ReadFile("../../db/schema.sql")
+		schema, err := os.ReadFile("../../db/schema.sql")
+		if err != nil {
+			t.Fatal(err)
+		}
 		a, err := dbadapter.Open("sqlite", filepath.Join(t.TempDir(), "t.db"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer a.Close()
+		defer func() {
+			if err := a.Close(); err != nil {
+				t.Errorf("closing adapter: %v", err)
+			}
+		}()
 		if err := a.ExecuteScript(string(schema)); err != nil {
 			t.Fatal(err)
 		}
@@ -120,5 +131,49 @@ func TestSeedIsDeterministic(t *testing.T) {
 	a, b := checksum(), checksum()
 	if a != b {
 		t.Fatalf("seed not deterministic: %d != %d", a, b)
+	}
+}
+
+// TestSampleSpecQueriesMatchSeedData guards against a benchmark that "runs"
+// but measures nothing: the sample spec's lookup email must exist, and its
+// DELETE cutoff must actually match rows, in the default seed data.
+func TestSampleSpecQueriesMatchSeedData(t *testing.T) {
+	schema, err := os.ReadFile("../../db/schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := dbadapter.Open("sqlite", filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := a.Close(); err != nil {
+			t.Errorf("closing adapter: %v", err)
+		}
+	}()
+	if err := a.ExecuteScript(string(schema)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Seed(10000, 50000); err != nil {
+		t.Fatal(err)
+	}
+
+	sp, err := spec.Load("../../benchmarks.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range sp.Benchmarks {
+		switch b.Name {
+		case "user_lookup_by_email":
+			n, err := a.QueryInt("SELECT COUNT(*) FROM users WHERE email = %s", b.Params...)
+			if err != nil || n != 1 {
+				t.Errorf("user_lookup_by_email should match exactly 1 row, got %d (err %v)", n, err)
+			}
+		case "batch_delete_logs":
+			n, err := a.QueryInt("SELECT COUNT(*) FROM logs WHERE created_at < %s", b.Params...)
+			if err != nil || n == 0 {
+				t.Errorf("batch_delete_logs should match some rows, got %d (err %v)", n, err)
+			}
+		}
 	}
 }

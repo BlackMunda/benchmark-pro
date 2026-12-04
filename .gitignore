@@ -1,5 +1,6 @@
 *.db
-results.json
-results2.json
-/benchmark-pro
-/benchmark-pro-server
+results*.json
+pg-results.json
+baseline*.json
+benchmark-pro
+benchmark-pro-server

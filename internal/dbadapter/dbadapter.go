@@ -30,7 +30,7 @@ func Open(engine, dsn string) (*Adapter, error) {
 		db.SetMaxOpenConns(1) // avoid "database is locked" from concurrent connections
 	}
 	if err := db.Ping(); err != nil {
-		db.Close()
+		_ = db.Close() // already returning the ping error
 		return nil, err
 	}
 	return &Adapter{db: db, engine: engine}, nil
@@ -93,13 +93,15 @@ func (a *Adapter) ExecuteMany(sqlText string, rows [][]any) error {
 	}
 	stmt, err := tx.Prepare(a.placeholders(sqlText))
 	if err != nil {
-		tx.Rollback()
+		_ = tx.Rollback() // already returning the prepare error
 		return err
 	}
-	defer stmt.Close()
+	defer func() {
+		_ = stmt.Close() // statement is done either way; commit/rollback decides the outcome
+	}()
 	for _, row := range rows {
 		if _, err := stmt.Exec(row...); err != nil {
-			tx.Rollback()
+			_ = tx.Rollback() // already returning the insert error
 			return err
 		}
 	}
@@ -123,12 +125,14 @@ func (a *Adapter) TimeQuery(sqlText string, params []any, rollback bool) (int64,
 			// fetch all rows, matching the Python adapters' fetchall()
 		}
 		qErr = rows.Err()
-		rows.Close()
+		if cerr := rows.Close(); qErr == nil {
+			qErr = cerr
+		}
 	}
 	elapsed := time.Since(start)
 
 	if qErr != nil {
-		tx.Rollback()
+		_ = tx.Rollback() // already returning the query error
 		return 0, qErr
 	}
 	if rollback {
